@@ -2,7 +2,6 @@ import json
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
-import json
 from pathlib import Path
 
 from django.http import JsonResponse
@@ -10,6 +9,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from rag import llm, retriever
+from rag import pokeapi
 
 _SESSION_STORE: Dict[str, Dict[str, Any]] = {}
 _CHAT_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -63,6 +63,11 @@ def chat(request):
     if ranking_payload:
         _set_cached_chat(session_id, message, ranking_payload)
         return JsonResponse(ranking_payload)
+
+    pokeapi_payload = _handle_pokeapi_lookup(message, session_id)
+    if pokeapi_payload:
+        _set_cached_chat(session_id, message, pokeapi_payload)
+        return JsonResponse(pokeapi_payload)
 
     list_payload = _handle_list_queries(message, session_id)
     if list_payload:
@@ -355,6 +360,96 @@ def _handle_item_lookup(message: str, session_id: str) -> Optional[Dict[str, Any
     }
 
 
+def _handle_pokeapi_lookup(message: str, session_id: str) -> Optional[Dict[str, Any]]:
+    if not _is_pokeapi_query(message):
+        return None
+
+    name_candidates = retriever.find_name_candidates(message)
+    session_state = _SESSION_STORE.get(session_id, {})
+    if not name_candidates and not _is_followup_question(message):
+        return None
+    pokemon_name = name_candidates[0] if name_candidates else session_state.get("last_pokemon")
+    if not pokemon_name:
+        return None
+
+    payload = pokeapi.get_pokemon(pokemon_name)
+    if not payload:
+        if _wants_moves(message):
+            return {
+                "status": "ok",
+                "answer": (
+                    "I couldn’t reach PokeAPI for learnset data. The local dataset doesn’t include "
+                    "Pokemon learnsets, so I can’t list moves right now."
+                ),
+                "citations": [],
+                "matches": 0,
+                "session_id": session_id,
+                "hero_image": None,
+                "warning": "PokeAPI is unavailable right now. Falling back to local data only.",
+            }
+        return None
+
+    profile = pokeapi.extract_profile(payload)
+    answer_lines = [f"Here’s what PokeAPI has for {pokemon_name.title()}."]
+    hero_image = profile.get("artwork") or profile.get("sprite")
+
+    if _wants_moves(message):
+        moves = profile.get("moves", [])
+        if moves:
+            answer_lines.append(f"- Moves (sample): {', '.join(moves[:12])}")
+        else:
+            answer_lines.append("- Moves: not available from PokeAPI.")
+
+    if _wants_abilities(message):
+        abilities = profile.get("abilities", [])
+        if abilities:
+            answer_lines.append(f"- Abilities: {', '.join(abilities)}")
+
+    if _wants_stats(message):
+        stats = profile.get("stats", {})
+        if stats:
+            answer_lines.append(
+                "- Base stats: "
+                + ", ".join(f"{key.replace('-', ' ')} {value}" for key, value in stats.items())
+            )
+
+    if _wants_profile(message):
+        height = profile.get("height")
+        weight = profile.get("weight")
+        if height is not None and weight is not None:
+            answer_lines.append(f"- Height: {height}, Weight: {weight}")
+
+    if _wants_type(message):
+        types = profile.get("types", [])
+        if types:
+            answer_lines.append(f"- Types: {', '.join(types)}")
+
+    if _wants_image(message):
+        answer_lines.append("- Image: included above if available.")
+
+    citations = [{
+        "id": profile.get("name") or pokemon_name,
+        "name": pokemon_name.title(),
+        "source": "pokeapi.co",
+        "snippet": "PokeAPI pokemon endpoint",
+        "rank": 1,
+        "kind": "pokemon",
+        "image_thumbnail": profile.get("sprite"),
+        "image_hires": profile.get("artwork"),
+        "types": ", ".join(profile.get("types", [])),
+    }]
+
+    return {
+        "status": "ok",
+        "answer": "\n".join(answer_lines),
+        "citations": citations,
+        "matches": 1,
+        "session_id": session_id,
+        "hero_image": hero_image,
+        "warning": None,
+    }
+
+
 def _handle_move_lookup(message: str, session_id: str) -> Optional[Dict[str, Any]]:
     query = message.lower()
     if "move" not in query and "moves" not in query:
@@ -532,6 +627,68 @@ def _normalize_text(value: str) -> str:
     lowered = value.lower()
     cleaned = "".join(char if char.isalnum() or char.isspace() else " " for char in lowered)
     return f" {' '.join(cleaned.split())} "
+
+
+def _is_pokeapi_query(message: str) -> bool:
+    lowered = message.lower()
+    return any(
+        token in lowered
+        for token in [
+            "move",
+            "moves",
+            "learnset",
+            "ability",
+            "abilities",
+            "stat",
+            "stats",
+            "attack",
+            "defense",
+            "speed",
+            "hp",
+            "height",
+            "weight",
+            "type",
+            "image",
+            "picture",
+            "sprite",
+            "show me",
+        ]
+    )
+
+
+def _wants_moves(message: str) -> bool:
+    lowered = message.lower()
+    return "move" in lowered or "moves" in lowered or "learnset" in lowered
+
+
+def _wants_abilities(message: str) -> bool:
+    lowered = message.lower()
+    return "ability" in lowered or "abilities" in lowered
+
+
+def _wants_stats(message: str) -> bool:
+    lowered = message.lower()
+    return any(token in lowered for token in ["stat", "stats", "attack", "defense", "speed", "hp"])
+
+
+def _wants_profile(message: str) -> bool:
+    lowered = message.lower()
+    return any(token in lowered for token in ["height", "weight"])
+
+
+def _wants_type(message: str) -> bool:
+    lowered = message.lower()
+    return "type" in lowered
+
+
+def _wants_image(message: str) -> bool:
+    lowered = message.lower()
+    return any(token in lowered for token in ["image", "picture", "sprite", "show me"])
+
+
+def _is_followup_question(message: str) -> bool:
+    lowered = message.lower()
+    return any(token in lowered for token in ["its", "their", "that one", "this one", "that pokemon", "this pokemon"])
 
 
 def _normalize_compact(value: str) -> str:

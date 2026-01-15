@@ -19,6 +19,7 @@ type ChatMessage = {
   content: string
   citations?: Citation[]
   heroImage?: string
+  warning?: string | null
 }
 
 const starterPrompts = [
@@ -75,6 +76,7 @@ function App() {
         content: payload.answer || 'I could not generate a response from the study set.',
         citations: payload.citations || [],
         heroImage: payload.hero_image,
+        warning: payload.warning || null,
       }
       setMessages((prev) => [...prev, assistantMessage])
     } catch (err) {
@@ -206,6 +208,9 @@ function App() {
                     <div className="hero-image">
                       <img src={message.heroImage} alt="Pokemon" />
                     </div>
+                  )}
+                  {message.warning && (
+                    <div className="warning-banner">{message.warning}</div>
                   )}
                   <p>{message.content}</p>
                   {message.citations && message.citations.length > 0 && (

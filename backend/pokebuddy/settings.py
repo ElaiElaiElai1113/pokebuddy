@@ -69,3 +69,5 @@ POKEBUDDY_CHROMA_PATH = os.environ.get("POKEBUDDY_CHROMA_PATH", str(BASE_DIR / "
 POKEBUDDY_COLLECTION = os.environ.get("POKEBUDDY_COLLECTION", "purukitto")
 POKEBUDDY_MODEL = os.environ.get("POKEBUDDY_MODEL", "gpt-4o-mini")
 POKEBUDDY_OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+POKEAPI_ENABLED = os.environ.get("POKEAPI_ENABLED", "true").lower() == "true"
+POKEAPI_BASE_URL = os.environ.get("POKEAPI_BASE_URL", "https://pokeapi.co/api/v2")
