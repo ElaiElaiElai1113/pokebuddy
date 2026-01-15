@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -14,6 +15,7 @@ from rag import pokeapi
 _SESSION_STORE: Dict[str, Dict[str, Any]] = {}
 _CHAT_CACHE: Dict[str, Dict[str, Any]] = {}
 _CHAT_CACHE_TTL = 180
+_SESSION_DB_PATH = Path(__file__).resolve().parent.parent / "session.sqlite3"
 
 
 def _parse_body(request) -> Dict[str, Any]:
@@ -54,15 +56,15 @@ def chat(request):
         return JsonResponse({"status": "error", "error": "Message is required."}, status=400)
 
     session_id = payload.get("session_id") or str(uuid.uuid4())
-    cached = _get_cached_chat(session_id, message)
-    if cached:
-        cached["session_id"] = session_id
-        return JsonResponse(cached)
-
     ranking_payload = _handle_stat_ranking(message, session_id)
     if ranking_payload:
         _set_cached_chat(session_id, message, ranking_payload)
         return JsonResponse(ranking_payload)
+
+    cached = _get_cached_chat(session_id, message)
+    if cached:
+        cached["session_id"] = session_id
+        return JsonResponse(cached)
 
     pokeapi_payload = _handle_pokeapi_lookup(message, session_id)
     if pokeapi_payload:
@@ -73,6 +75,11 @@ def chat(request):
     if list_payload:
         _set_cached_chat(session_id, message, list_payload)
         return JsonResponse(list_payload)
+
+    team_payload = _handle_team_builder(message, session_id)
+    if team_payload:
+        _set_cached_chat(session_id, message, team_payload)
+        return JsonResponse(team_payload)
 
     type_payload = _handle_type_lookup(message, session_id)
     if type_payload:
@@ -98,11 +105,12 @@ def chat(request):
             "matches": 0,
             "session_id": session_id,
             "hero_image": None,
+            "warning": None,
         }
         _set_cached_chat(session_id, message, response_payload)
         return JsonResponse(response_payload)
 
-    session_state = _SESSION_STORE.get(session_id, {})
+    session_state = _SESSION_STORE.get(session_id) or _get_session_state(session_id)
     focus_name = None if name_candidates else session_state.get("last_pokemon")
     results = retriever.query_collection(message, focus_name=focus_name)
     context_chunks = []
@@ -134,8 +142,25 @@ def chat(request):
 
     for meta in results.metadatas:
         if meta.get("kind") == "pokemon" and meta.get("name"):
-            _SESSION_STORE[session_id] = {"last_pokemon": meta.get("name")}
+            _set_session_state(session_id, meta.get("name"))
             break
+
+    low_confidence = _is_low_confidence(results, name_candidates)
+    if low_confidence:
+        response_payload = {
+            "status": "ok",
+            "answer": (
+                "I’m not confident I have enough grounded data to answer that. "
+                "Try asking about a specific Pokemon, move, type, or item."
+            ),
+            "citations": [],
+            "matches": 0,
+            "session_id": session_id,
+            "hero_image": None,
+            "warning": "Low confidence: results did not meet the relevance threshold.",
+        }
+        _set_cached_chat(session_id, message, response_payload)
+        return JsonResponse(response_payload)
 
     answer = llm.generate_answer(message, context_chunks)
     response_payload = {
@@ -145,6 +170,7 @@ def chat(request):
         "matches": len(results.documents),
         "session_id": session_id,
         "hero_image": hero_image,
+        "warning": None,
     }
     _set_cached_chat(session_id, message, response_payload)
     return JsonResponse(response_payload)
@@ -255,7 +281,7 @@ def _handle_stat_ranking(message: str, session_id: str) -> Optional[Dict[str, An
     ranked = []
     for record in records:
         base = record.get("base") or {}
-        value = base.get(stat_key)
+        value = _get_base_stat_value(base, stat_key)
         if value is None:
             continue
         ranked.append((record, value))
@@ -267,7 +293,7 @@ def _handle_stat_ranking(message: str, session_id: str) -> Optional[Dict[str, An
 
     title = "highest" if direction == "desc" else "lowest"
     readable_stat = stat_key.replace("sp.", "sp ").title()
-    lines = [f"Here are the {limit} Pokemon with the {title} {readable_stat}:"]
+    lines = [f"Here are the {limit} Pokemon with the {title} {readable_stat} (from the local dataset):"]
     citations = []
     hero_image = None
     for index, (record, value) in enumerate(top_entries, start=1):
@@ -586,6 +612,74 @@ def _handle_list_queries(message: str, session_id: str) -> Optional[Dict[str, An
     return None
 
 
+def _handle_team_builder(message: str, session_id: str) -> Optional[Dict[str, Any]]:
+    query = message.lower()
+    if "team" not in query:
+        return None
+
+    records = _get_pokedex_records()
+    if not records:
+        return None
+
+    name_candidates = retriever.find_name_candidates(message)
+    anchor = name_candidates[0] if name_candidates else None
+    if not anchor:
+        return {
+            "status": "ok",
+            "answer": "Tell me a Pokemon to build around, like “Build a team around Charizard.”",
+            "citations": [],
+            "matches": 0,
+            "session_id": session_id,
+            "hero_image": None,
+        }
+
+    anchor_record = _find_pokedex_record(records, anchor)
+    if not anchor_record:
+        return None
+
+    weaknesses = _collect_weaknesses(anchor_record, _get_type_records())
+    suggestions = _pick_team_suggestions(records, weaknesses, anchor)
+
+    lines = [f"Here’s a starter team built around {anchor}:"]
+    lines.append(f"- Anchor: {anchor}")
+    for index, record in enumerate(suggestions, start=1):
+        name = _record_english_name(record)
+        types = ", ".join(record.get("type") or [])
+        lines.append(f"- {index}. {name} ({types})")
+
+    citations = []
+    hero_image = None
+    for rank, record in enumerate([anchor_record] + suggestions, start=1):
+        name = _record_english_name(record)
+        image = record.get("image") or {}
+        thumb = image.get("thumbnail") if isinstance(image, dict) else None
+        sprite = image.get("sprite") if isinstance(image, dict) else None
+        hires = image.get("hires") if isinstance(image, dict) else None
+        if hero_image is None:
+            hero_image = hires or thumb or sprite
+        citations.append({
+            "id": record.get("id"),
+            "name": name,
+            "source": "pokedex.json",
+            "snippet": f"Types: {record.get('type')}",
+            "rank": rank,
+            "kind": "pokemon",
+            "types": ", ".join(record.get("type") or []),
+            "image_thumbnail": thumb,
+            "image_sprite": sprite,
+            "image_hires": hires,
+        })
+
+    return {
+        "status": "ok",
+        "answer": "\n".join(lines),
+        "citations": citations,
+        "matches": len(citations),
+        "session_id": session_id,
+        "hero_image": hero_image,
+    }
+
+
 def _parse_stat_query(query: str) -> Optional[Tuple[str, int, str]]:
     if "fastest" in query:
         return ("speed", 1, "desc")
@@ -794,6 +888,83 @@ def _format_list_response(title: str, matches: List[Dict[str, Any]], session_id:
     }
 
 
+def _get_base_stat_value(base: Dict[str, Any], stat_key: str) -> Optional[int]:
+    if stat_key in base:
+        return base.get(stat_key)
+    title_key = stat_key.replace("sp.", "Sp.").title()
+    if title_key in base:
+        return base.get(title_key)
+    # Normalize keys for safety.
+    lowered = {str(key).lower(): value for key, value in base.items()}
+    return lowered.get(stat_key.lower())
+
+
+def _find_pokedex_record(records: List[Dict[str, Any]], name: str) -> Optional[Dict[str, Any]]:
+    target = name.lower()
+    for record in records:
+        record_name = _record_english_name(record).lower()
+        if record_name == target:
+            return record
+    return None
+
+
+def _record_english_name(record: Dict[str, Any]) -> str:
+    name = record.get("name", {})
+    if isinstance(name, dict):
+        return name.get("english") or name.get("en") or str(name)
+    return str(name)
+
+
+def _collect_weaknesses(record: Dict[str, Any], type_records: List[Dict[str, Any]]) -> List[str]:
+    types = record.get("type") or []
+    weaknesses = set()
+    for poke_type in types:
+        weaknesses.update(_invert_effective_types(type_records, poke_type))
+    return sorted(weaknesses)
+
+
+def _pick_team_suggestions(records: List[Dict[str, Any]], weaknesses: List[str], anchor: str) -> List[Dict[str, Any]]:
+    suggestions = []
+    used = {anchor.lower()}
+    for weakness in weaknesses:
+        for record in records:
+            name = _record_english_name(record)
+            if name.lower() in used:
+                continue
+            if weakness in (record.get("type") or []):
+                continue
+            types = record.get("type") or []
+            if types and _type_is_effective_against(types, weakness):
+                suggestions.append(record)
+                used.add(name.lower())
+                break
+        if len(suggestions) >= 5:
+            break
+    if len(suggestions) < 5:
+        for record in records:
+            name = _record_english_name(record)
+            if name.lower() in used:
+                continue
+            suggestions.append(record)
+            used.add(name.lower())
+            if len(suggestions) >= 5:
+                break
+    return suggestions
+
+
+def _type_is_effective_against(types: List[str], target_type: str) -> bool:
+    type_records = _get_type_records()
+    target = target_type.lower()
+    for poke_type in types:
+        for record in type_records:
+            name = (record.get("english") or "").lower()
+            if name == poke_type.lower():
+                effective = [item.lower() for item in record.get("effective", []) or []]
+                if target in effective:
+                    return True
+    return False
+
+
 def _get_cached_chat(session_id: str, message: str) -> Dict[str, Any]:
     cache_key = f"{session_id}:{message.lower().strip()}"
     cached = _CHAT_CACHE.get(cache_key)
@@ -808,3 +979,48 @@ def _get_cached_chat(session_id: str, message: str) -> Dict[str, Any]:
 def _set_cached_chat(session_id: str, message: str, payload: Dict[str, Any]) -> None:
     cache_key = f"{session_id}:{message.lower().strip()}"
     _CHAT_CACHE[cache_key] = {"timestamp": time.time(), "payload": payload}
+
+
+def _init_session_db() -> None:
+    with sqlite3.connect(_SESSION_DB_PATH) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, last_pokemon TEXT, updated_at REAL)"
+        )
+        conn.commit()
+
+
+def _get_session_state(session_id: str) -> Dict[str, Any]:
+    _init_session_db()
+    with sqlite3.connect(_SESSION_DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT last_pokemon FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    if row and row[0]:
+        state = {"last_pokemon": row[0]}
+        _SESSION_STORE[session_id] = state
+        return state
+    return {}
+
+
+def _set_session_state(session_id: str, last_pokemon: str) -> None:
+    _init_session_db()
+    _SESSION_STORE[session_id] = {"last_pokemon": last_pokemon}
+    with sqlite3.connect(_SESSION_DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO sessions (session_id, last_pokemon, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET last_pokemon=excluded.last_pokemon, updated_at=excluded.updated_at",
+            (session_id, last_pokemon, time.time()),
+        )
+        conn.commit()
+
+
+def _is_low_confidence(results: retriever.RetrievalResult, name_candidates: List[str]) -> bool:
+    if name_candidates:
+        return False
+    if not results.documents:
+        return True
+    if not results.distances:
+        return False
+    min_distance = min(results.distances)
+    return min_distance > 0.55

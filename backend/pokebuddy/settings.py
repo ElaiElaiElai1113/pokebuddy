@@ -71,3 +71,6 @@ POKEBUDDY_MODEL = os.environ.get("POKEBUDDY_MODEL", "gpt-4o-mini")
 POKEBUDDY_OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 POKEAPI_ENABLED = os.environ.get("POKEAPI_ENABLED", "true").lower() == "true"
 POKEAPI_BASE_URL = os.environ.get("POKEAPI_BASE_URL", "https://pokeapi.co/api/v2")
+OLLAMA_ENABLED = os.environ.get("OLLAMA_ENABLED", "true").lower() == "true"
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1:8b")

@@ -1,4 +1,5 @@
 from typing import Dict, List
+import requests
 import json
 from pathlib import Path
 from django.conf import settings
@@ -9,6 +10,8 @@ from django.conf import settings
 def generate_answer(question: str, context_chunks: List[Dict[str, str]]) -> str:
     if settings.POKEBUDDY_OPENAI_API_KEY:
         return _generate_with_openai(question, context_chunks)
+    if settings.OLLAMA_ENABLED:
+        return _generate_with_ollama(question, context_chunks)
     return _generate_extractive(question, context_chunks)
 
 
@@ -25,9 +28,12 @@ def _generate_with_openai(question: str, context_chunks: List[Dict[str, str]]) -
 
     system_prompt = (
         "You are Pokebuddy, a study coach for Pokemon data. "
-        "Answer using ONLY the provided sources. "
-        "Cite sources inline using [number]. If the answer is not in the sources, say you don't know. "
-        "Format the response with short sections and bullet points for readability."
+        "First list a short 'Key facts' section using the sources. Then provide the answer. "
+        "Answer using the provided sources. If a detail is not in the sources, you may use general "
+        "knowledge only if you are confident; label it as 'General knowledge:'. "
+        "If you are unsure, say you don't know. "
+        "Cite sources inline using [number] when you use them. "
+        "Prefer concise, structured answers with short sections and bullets."
     )
     user_prompt = f"Question: {question}\n\nSources:\n{sources_text}"
 
@@ -40,6 +46,40 @@ def _generate_with_openai(question: str, context_chunks: List[Dict[str, str]]) -
         temperature=0.2,
     )
     return response.choices[0].message.content.strip()
+
+
+def _generate_with_ollama(question: str, context_chunks: List[Dict[str, str]]) -> str:
+    sources_text = "\n".join(
+        f"[{index + 1}] {chunk['text']}" for index, chunk in enumerate(context_chunks)
+    )
+    system_prompt = (
+        "You are Pokebuddy, a study coach for Pokemon data. "
+        "First list a short 'Key facts' section using the sources. Then provide the answer. "
+        "Use the sources when they are relevant. You may use general knowledge only if the sources "
+        "do not contain the needed information and you are confident. "
+        "If unsure, say you don't know. "
+        "Cite sources inline using [number] when you use them. "
+        "If you answer from general knowledge, say so clearly with the label 'General knowledge:'. "
+        "Keep the answer concise and structured. "
+        "Avoid inventing stats, moves, or items not in sources."
+    )
+    user_prompt = f"Question: {question}\n\nSources:\n{sources_text}"
+    payload = {
+        "model": settings.OLLAMA_MODEL,
+        "prompt": f"{system_prompt}\n\n{user_prompt}",
+        "stream": False,
+    }
+    try:
+        response = requests.post(
+            f"{settings.OLLAMA_BASE_URL}/api/generate",
+            json=payload,
+            timeout=30,
+        )
+        response.raise_for_status()
+    except requests.RequestException:
+        return _generate_extractive(question, context_chunks)
+    data = response.json()
+    return data.get("response", "").strip() or _generate_extractive(question, context_chunks)
 
 
 def _generate_extractive(question: str, context_chunks: List[Dict[str, str]]) -> str:

@@ -66,6 +66,9 @@ Open `http://localhost:5173` and start asking questions.
 - `VITE_API_BASE_URL`: frontend API base (default `http://localhost:8000/api`).
 - `POKEAPI_ENABLED`: optional; when `true`, queries can be enriched using PokeAPI.
 - `POKEAPI_BASE_URL`: optional override for the PokeAPI base URL.
+- `OLLAMA_ENABLED`: optional; when `true`, uses a local Ollama model for responses.
+- `OLLAMA_BASE_URL`: optional; Ollama server URL (default `http://localhost:11434`).
+- `OLLAMA_MODEL`: optional; Ollama model name (default `llama3.1:8b`).
 
 Example:
 

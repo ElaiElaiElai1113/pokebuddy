@@ -50,6 +50,8 @@ function App() {
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({})
+  const [citationTabs, setCitationTabs] = useState<Record<string, 'snippet' | 'meta'>>({})
 
   const sendMessage = async (prompt: string) => {
     if (!prompt.trim() || loading) return
@@ -105,6 +107,32 @@ function App() {
       void sendMessage(input)
     }
   }
+
+  const pinnedPokemon = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i]
+      if (message.role !== 'assistant' || !message.citations) continue
+      const pokemon = message.citations.find((citation) => citation.kind === 'pokemon')
+      if (pokemon?.name) return pokemon.name
+    }
+    return null
+  }, [messages])
+
+  const toggleSources = (key: string) => {
+    setExpandedSources((prev) => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  const setCitationTab = (key: string, tab: 'snippet' | 'meta') => {
+    setCitationTabs((prev) => ({ ...prev, [key]: tab }))
+  }
+
+  const quickFilters = [
+    { label: 'Moves', prompt: 'List notable moves for Pikachu.' },
+    { label: 'Stats', prompt: 'Summarize Charizard base stats.' },
+    { label: 'Type matchups', prompt: 'What is Water type strong against?' },
+    { label: 'Items', prompt: 'What does Master Ball do?' },
+    { label: 'Evolution', prompt: 'Show Bulbasaur evolution line.' },
+  ]
 
   return (
     <div className="app">
@@ -200,9 +228,34 @@ function App() {
             </div>
           </div>
 
+          <div className="context-bar">
+            <div>
+              <strong>Context</strong>
+              <span>{pinnedPokemon ? `Studying ${pinnedPokemon}` : 'No active focus yet'}</span>
+            </div>
+            <div className="confidence">
+              <span>Confidence</span>
+              <strong>{Math.min(100, (messages[messages.length - 1]?.citations?.length || 0) * 20)}%</strong>
+            </div>
+          </div>
+
+          <div className="quick-filters">
+            {quickFilters.map((filter) => (
+              <button key={filter.label} type="button" onClick={() => sendMessage(filter.prompt)}>
+                {filter.label}
+              </button>
+            ))}
+          </div>
+
           <div className="chat-window">
-            {messages.map((message, index) => (
-              <div key={`${message.role}-${index}`} className={`message ${message.role}`}>
+            {messages.map((message, index) => {
+              const prev = messages[index - 1]
+              const grouped = prev?.role === message.role
+              return (
+              <div
+                key={`${message.role}-${index}`}
+                className={`message ${message.role}${grouped ? ' grouped' : ''}`}
+              >
                 <div className="bubble">
                   {message.heroImage && (
                     <div className="hero-image">
@@ -215,10 +268,23 @@ function App() {
                   <p>{message.content}</p>
                   {message.citations && message.citations.length > 0 && (
                     <div className="citations">
-                      <span>Sources</span>
-                      <div className="citation-list">
-                        {message.citations.map((citation) => (
-                          <div key={`${citation.id}-${citation.rank}`} className="citation">
+                      <div className="citation-header-row">
+                        <span>Sources</span>
+                        <button
+                          type="button"
+                          className="toggle-sources"
+                          onClick={() => toggleSources(`${message.role}-${index}`)}
+                        >
+                          {expandedSources[`${message.role}-${index}`] ? 'Hide' : 'Show'} details
+                        </button>
+                      </div>
+                      {expandedSources[`${message.role}-${index}`] && (
+                        <div className="citation-list">
+                        {message.citations.map((citation) => {
+                          const citationKey = `${message.role}-${index}-${citation.id}-${citation.rank}`
+                          const activeTab = citationTabs[citationKey] || 'snippet'
+                          return (
+                          <div key={citationKey} className="citation">
                             <div className="citation-header">
                               {citation.image_thumbnail && (
                                 <img src={citation.image_thumbnail} alt={citation.name || 'Pokemon'} />
@@ -235,15 +301,49 @@ function App() {
                                 )}
                               </div>
                             </div>
-                            <p>{citation.snippet}</p>
+                            <div className="citation-tabs">
+                              <button
+                                type="button"
+                                className={activeTab === 'snippet' ? 'active' : ''}
+                                onClick={() => setCitationTab(citationKey, 'snippet')}
+                              >
+                                Snippet
+                              </button>
+                              <button
+                                type="button"
+                                className={activeTab === 'meta' ? 'active' : ''}
+                                onClick={() => setCitationTab(citationKey, 'meta')}
+                              >
+                                Meta
+                              </button>
+                            </div>
+                            {activeTab === 'snippet' ? (
+                              <p>{citation.snippet}</p>
+                            ) : (
+                              <p>
+                                Source: {citation.source || 'Local dataset'}
+                                {citation.types ? ` · Types: ${citation.types}` : ''}
+                              </p>
+                            )}
                           </div>
-                        ))}
-                      </div>
+                        )})}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               </div>
-            ))}
+            )})}
+            {loading && (
+              <div className="message assistant grouped">
+                <div className="bubble typing">
+                  <span className="dotting" />
+                  <span className="dotting" />
+                  <span className="dotting" />
+                  <span className="typing-text">Thinking...</span>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="suggestions">

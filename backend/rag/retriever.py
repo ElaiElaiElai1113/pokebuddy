@@ -1,5 +1,7 @@
 from dataclasses import dataclass
+import difflib
 import json
+import math
 import os
 import re
 import time
@@ -76,21 +78,23 @@ _QUERY_CACHE_TTL = 180
 _QUERY_CACHE_LIMIT = 200
 
 
-def query_collection(question: str, top_k: int = 5, focus_name: Optional[str] = None) -> RetrievalResult:
-    cache_key = (question.strip().lower(), focus_name.lower() if focus_name else None, top_k)
+def query_collection(question: str, top_k: Optional[int] = None, focus_name: Optional[str] = None) -> RetrievalResult:
+    resolved_top_k = top_k or _default_top_k(question)
+    cache_key = (question.strip().lower(), focus_name.lower() if focus_name else None, resolved_top_k)
     cached = _get_cached_query(cache_key)
     if cached:
         return cached
 
     collection = get_collection()
-    filtered_results = _query_with_name_filter(collection, question, top_k, focus_name=focus_name)
-    results = filtered_results or collection.query(query_texts=[question], n_results=top_k)
+    filtered_results = _query_with_name_filter(collection, question, resolved_top_k, focus_name=focus_name)
+    results = filtered_results or collection.query(query_texts=[question], n_results=resolved_top_k)
     documents = results.get("documents", [[]])[0]
     metadatas = results.get("metadatas", [[]])[0]
     distances = results.get("distances", [[]])[0]
 
+    documents, metadatas, distances = _rerank(question, documents, metadatas, distances)
     documents, metadatas, distances = _maybe_expand_with_type_docs(
-        collection, documents, metadatas, distances, top_k
+        collection, documents, metadatas, distances, resolved_top_k
     )
     result = RetrievalResult(documents=documents, metadatas=metadatas, distances=distances)
     _set_cached_query(cache_key, result)
@@ -171,6 +175,10 @@ def _extract_name_candidates(question: str) -> List[Tuple[str, List[str]]]:
         if f" {key} " in normalized_question:
             matches.append(value)
     matches.sort(key=lambda item: len(item[0]), reverse=True)
+    if matches:
+        return matches
+    fuzzy = _fuzzy_name_candidates(normalized_question, name_map)
+    return fuzzy
     return matches
 
 
@@ -197,6 +205,20 @@ def _get_name_map() -> Dict[str, Tuple[str, List[str]]]:
                 name_map[normalized] = (name, [kind])
     _NAME_CACHE = name_map
     return name_map
+
+
+def _fuzzy_name_candidates(question: str, name_map: Dict[str, Tuple[str, List[str]]]) -> List[Tuple[str, List[str]]]:
+    tokens = [token for token in question.split() if len(token) >= 4]
+    if not tokens:
+        return []
+    keys = list(name_map.keys())
+    matches = []
+    for token in tokens:
+        close = difflib.get_close_matches(token, keys, n=2, cutoff=0.88)
+        for match in close:
+            matches.append(name_map[match])
+    matches.sort(key=lambda item: len(item[0]), reverse=True)
+    return matches
 
 
 def _get_dataset_paths() -> List[str]:
@@ -304,6 +326,93 @@ def _get_type_matchups() -> Dict[str, List[str]]:
                 matchups[effective_type].append(target)
     _TYPE_MATCHUP_CACHE = matchups
     return matchups
+
+
+def _default_top_k(question: str) -> int:
+    lowered = question.lower()
+    if "compare" in lowered or " vs " in lowered or "versus" in lowered:
+        return 6
+    if "move" in lowered or "moves" in lowered or "learnset" in lowered:
+        return 6
+    if "summary" in lowered or "summarize" in lowered or "overview" in lowered:
+        return 5
+    return 4
+
+
+def _rerank(question: str, documents, metadatas, distances):
+    if not documents:
+        return documents, metadatas, distances
+    bm25_scores = _bm25_scores(question, documents)
+    dist_scores = _normalize_distances(distances, len(documents))
+    combined = []
+    for index, bm25_score in enumerate(bm25_scores):
+        dist_score = dist_scores[index] if dist_scores else 0.0
+        combined.append((index, 0.7 * bm25_score + 0.3 * dist_score))
+    combined.sort(key=lambda item: item[1], reverse=True)
+    ranked_docs = [documents[index] for index, _score in combined]
+    ranked_meta = [metadatas[index] for index, _score in combined]
+    ranked_dist = [distances[index] for index, _score in combined] if distances else []
+    return ranked_docs, ranked_meta, ranked_dist
+
+
+def _normalize_distances(distances, count: int) -> List[float]:
+    if not distances or len(distances) != count:
+        return []
+    min_d = min(distances)
+    max_d = max(distances)
+    if max_d == min_d:
+        return [1.0 for _ in distances]
+    return [1.0 - (d - min_d) / (max_d - min_d) for d in distances]
+
+
+def _bm25_scores(question: str, documents: List[str]) -> List[float]:
+    tokens = [_tokenize(question)]
+    doc_tokens = [_tokenize(doc) for doc in documents]
+    doc_lengths = [len(tokens) for tokens in doc_tokens]
+    avg_len = sum(doc_lengths) / len(doc_lengths) if doc_lengths else 1.0
+    idf = _compute_idf(doc_tokens)
+
+    k1 = 1.2
+    b = 0.75
+    scores = []
+    query_terms = tokens[0]
+    for doc_index, doc in enumerate(doc_tokens):
+        score = 0.0
+        doc_len = doc_lengths[doc_index] or 1
+        frequencies = _term_frequencies(doc)
+        for term in query_terms:
+            if term not in frequencies:
+                continue
+            term_freq = frequencies[term]
+            denom = term_freq + k1 * (1 - b + b * (doc_len / avg_len))
+            score += idf.get(term, 0.0) * (term_freq * (k1 + 1) / denom)
+        scores.append(score)
+    max_score = max(scores) if scores else 1.0
+    return [score / max_score if max_score else 0.0 for score in scores]
+
+
+def _compute_idf(doc_tokens: List[List[str]]) -> Dict[str, float]:
+    doc_count = len(doc_tokens)
+    term_docs: Dict[str, int] = {}
+    for tokens in doc_tokens:
+        for token in set(tokens):
+            term_docs[token] = term_docs.get(token, 0) + 1
+    idf = {}
+    for term, count in term_docs.items():
+        idf[term] = math.log(1 + (doc_count - count + 0.5) / (count + 0.5))
+    return idf
+
+
+def _term_frequencies(tokens: List[str]) -> Dict[str, int]:
+    frequencies: Dict[str, int] = {}
+    for token in tokens:
+        frequencies[token] = frequencies.get(token, 0) + 1
+    return frequencies
+
+
+def _tokenize(text: str) -> List[str]:
+    cleaned = re.sub(r"[^a-zA-Z0-9\\s]", " ", text.lower())
+    return [token for token in cleaned.split() if token]
 
 
 def _split_types(value):
