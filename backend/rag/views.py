@@ -97,6 +97,7 @@ def chat(request):
         return JsonResponse(item_payload)
 
     name_candidates = retriever.find_name_candidates(message)
+    intent = _infer_intent_category(message)
     if not _is_pokemon_related(message, name_candidates):
         response_payload = {
             "status": "ok",
@@ -111,6 +112,8 @@ def chat(request):
         return JsonResponse(response_payload)
 
     session_state = _SESSION_STORE.get(session_id) or _get_session_state(session_id)
+    last_pokemon = session_state.get("last_pokemon")
+    last_topic = session_state.get("last_topic")
     focus_name = None if name_candidates else session_state.get("last_pokemon")
     results = retriever.query_collection(message, focus_name=focus_name)
     context_chunks = []
@@ -142,8 +145,24 @@ def chat(request):
 
     for meta in results.metadatas:
         if meta.get("kind") == "pokemon" and meta.get("name"):
-            _set_session_state(session_id, meta.get("name"))
+            _set_session_state(session_id, meta.get("name"), intent or last_topic)
             break
+
+    if _needs_clarification(message, intent):
+        response_payload = {
+            "status": "ok",
+            "answer": (
+                "Quick check: do you want base stats or competitive performance? "
+                "If base stats, which one (attack, defense, sp. attack, sp. defense, speed, hp)?"
+            ),
+            "citations": [],
+            "matches": 0,
+            "session_id": session_id,
+            "hero_image": None,
+            "warning": "Clarification needed to answer accurately.",
+        }
+        _set_cached_chat(session_id, message, response_payload)
+        return JsonResponse(response_payload)
 
     low_confidence = _is_low_confidence(results, name_candidates)
     if low_confidence:
@@ -162,7 +181,8 @@ def chat(request):
         _set_cached_chat(session_id, message, response_payload)
         return JsonResponse(response_payload)
 
-    answer = llm.generate_answer(message, context_chunks)
+    question_for_llm = _augment_question_with_memory(message, last_pokemon, last_topic)
+    answer = llm.generate_answer(question_for_llm, context_chunks)
     response_payload = {
         "status": "ok",
         "answer": answer,
@@ -174,6 +194,22 @@ def chat(request):
     }
     _set_cached_chat(session_id, message, response_payload)
     return JsonResponse(response_payload)
+
+
+@require_http_methods(["GET"])
+def autocomplete(request):
+    query = request.GET.get("q", "").strip().lower()
+    if not query:
+        return JsonResponse({"status": "ok", "results": []})
+    records = _get_pokedex_records()
+    results = []
+    for record in records:
+        name = _record_english_name(record)
+        if query in name.lower():
+            results.append(name)
+        if len(results) >= 8:
+            break
+    return JsonResponse({"status": "ok", "results": results})
 
 
 def _is_pokemon_related(message: str, name_candidates) -> bool:
@@ -416,28 +452,34 @@ def _handle_pokeapi_lookup(message: str, session_id: str) -> Optional[Dict[str, 
         return None
 
     profile = pokeapi.extract_profile(payload)
-    answer_lines = [f"Here’s what PokeAPI has for {pokemon_name.title()}."]
+    answer_lines = [
+        f"Here’s what PokeAPI has for {pokemon_name.title()}.",
+        "Key facts:",
+    ]
     hero_image = profile.get("artwork") or profile.get("sprite")
 
     if _wants_moves(message):
         moves = profile.get("moves", [])
         if moves:
-            answer_lines.append(f"- Moves (sample): {', '.join(moves[:12])}")
+            formatted_moves = _format_move_list(moves[:12])
+            answer_lines.append("- Moves (sample):")
+            answer_lines.extend([f"  • {move}" for move in formatted_moves])
         else:
             answer_lines.append("- Moves: not available from PokeAPI.")
 
     if _wants_abilities(message):
         abilities = profile.get("abilities", [])
         if abilities:
-            answer_lines.append(f"- Abilities: {', '.join(abilities)}")
+            formatted = _format_name_list(abilities)
+            answer_lines.append(f"- Abilities: {', '.join(formatted)}")
 
     if _wants_stats(message):
         stats = profile.get("stats", {})
         if stats:
-            answer_lines.append(
-                "- Base stats: "
-                + ", ".join(f"{key.replace('-', ' ')} {value}" for key, value in stats.items())
+            formatted_stats = ", ".join(
+                f"{key.replace('-', ' ').title()} {value}" for key, value in stats.items()
             )
+            answer_lines.append(f"- Base stats: {formatted_stats}")
 
     if _wants_profile(message):
         height = profile.get("height")
@@ -448,7 +490,8 @@ def _handle_pokeapi_lookup(message: str, session_id: str) -> Optional[Dict[str, 
     if _wants_type(message):
         types = profile.get("types", [])
         if types:
-            answer_lines.append(f"- Types: {', '.join(types)}")
+            formatted = _format_name_list(types)
+            answer_lines.append(f"- Types: {', '.join(formatted)}")
 
     if _wants_image(message):
         answer_lines.append("- Image: included above if available.")
@@ -614,7 +657,7 @@ def _handle_list_queries(message: str, session_id: str) -> Optional[Dict[str, An
 
 def _handle_team_builder(message: str, session_id: str) -> Optional[Dict[str, Any]]:
     query = message.lower()
-    if "team" not in query:
+    if "team" not in query and "build" not in query:
         return None
 
     records = _get_pokedex_records()
@@ -638,7 +681,7 @@ def _handle_team_builder(message: str, session_id: str) -> Optional[Dict[str, An
         return None
 
     weaknesses = _collect_weaknesses(anchor_record, _get_type_records())
-    suggestions = _pick_team_suggestions(records, weaknesses, anchor)
+    suggestions = _pick_team_suggestions(records, weaknesses, anchor_record)
 
     lines = [f"Here’s a starter team built around {anchor}:"]
     lines.append(f"- Anchor: {anchor}")
@@ -785,6 +828,18 @@ def _is_followup_question(message: str) -> bool:
     return any(token in lowered for token in ["its", "their", "that one", "this one", "that pokemon", "this pokemon"])
 
 
+def _format_name_list(values: List[str]) -> List[str]:
+    return [_format_title(value) for value in values]
+
+
+def _format_move_list(values: List[str]) -> List[str]:
+    return [_format_title(value) for value in values]
+
+
+def _format_title(value: str) -> str:
+    return value.replace("-", " ").title()
+
+
 def _normalize_compact(value: str) -> str:
     lowered = value.lower()
     cleaned = "".join(char for char in lowered if char.isalnum())
@@ -923,30 +978,46 @@ def _collect_weaknesses(record: Dict[str, Any], type_records: List[Dict[str, Any
     return sorted(weaknesses)
 
 
-def _pick_team_suggestions(records: List[Dict[str, Any]], weaknesses: List[str], anchor: str) -> List[Dict[str, Any]]:
+def _pick_team_suggestions(
+    records: List[Dict[str, Any]],
+    weaknesses: List[str],
+    anchor_record: Dict[str, Any],
+) -> List[Dict[str, Any]]:
     suggestions = []
-    used = {anchor.lower()}
+    anchor_name = _record_english_name(anchor_record).lower()
+    anchor_types = {t.lower() for t in (anchor_record.get("type") or [])}
+    used_names = {anchor_name}
+    used_types = set(anchor_types)
     for weakness in weaknesses:
         for record in records:
             name = _record_english_name(record)
-            if name.lower() in used:
+            if name.lower() in used_names:
                 continue
-            if weakness in (record.get("type") or []):
+            if _is_same_line(anchor_record, record):
                 continue
-            types = record.get("type") or []
-            if types and _type_is_effective_against(types, weakness):
+            record_types = [t.lower() for t in (record.get("type") or [])]
+            if any(t in used_types for t in record_types):
+                continue
+            if _type_is_effective_against(record_types, weakness.lower()):
                 suggestions.append(record)
-                used.add(name.lower())
+                used_names.add(name.lower())
+                used_types.update(record_types)
                 break
         if len(suggestions) >= 5:
             break
     if len(suggestions) < 5:
         for record in records:
             name = _record_english_name(record)
-            if name.lower() in used:
+            if name.lower() in used_names:
+                continue
+            if _is_same_line(anchor_record, record):
+                continue
+            record_types = [t.lower() for t in (record.get("type") or [])]
+            if any(t in used_types for t in record_types):
                 continue
             suggestions.append(record)
-            used.add(name.lower())
+            used_names.add(name.lower())
+            used_types.update(record_types)
             if len(suggestions) >= 5:
                 break
     return suggestions
@@ -962,6 +1033,20 @@ def _type_is_effective_against(types: List[str], target_type: str) -> bool:
                 effective = [item.lower() for item in record.get("effective", []) or []]
                 if target in effective:
                     return True
+    return False
+
+
+def _is_same_line(anchor_record: Dict[str, Any], record: Dict[str, Any]) -> bool:
+    anchor_id = anchor_record.get("id")
+    if not anchor_id:
+        return False
+    anchor_evo = str(anchor_record.get("evolution") or "")
+    record_evo = str(record.get("evolution") or "")
+    record_id = record.get("id")
+    if record_id and str(record_id) in anchor_evo:
+        return True
+    if str(anchor_id) in record_evo:
+        return True
     return False
 
 
@@ -984,8 +1069,9 @@ def _set_cached_chat(session_id: str, message: str, payload: Dict[str, Any]) -> 
 def _init_session_db() -> None:
     with sqlite3.connect(_SESSION_DB_PATH) as conn:
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, last_pokemon TEXT, updated_at REAL)"
+            "CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, last_pokemon TEXT, last_topic TEXT, updated_at REAL)"
         )
+        _ensure_column(conn, "sessions", "last_topic")
         conn.commit()
 
 
@@ -993,24 +1079,24 @@ def _get_session_state(session_id: str) -> Dict[str, Any]:
     _init_session_db()
     with sqlite3.connect(_SESSION_DB_PATH) as conn:
         row = conn.execute(
-            "SELECT last_pokemon FROM sessions WHERE session_id = ?",
+            "SELECT last_pokemon, last_topic FROM sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
     if row and row[0]:
-        state = {"last_pokemon": row[0]}
+        state = {"last_pokemon": row[0], "last_topic": row[1]}
         _SESSION_STORE[session_id] = state
         return state
     return {}
 
 
-def _set_session_state(session_id: str, last_pokemon: str) -> None:
+def _set_session_state(session_id: str, last_pokemon: str, last_topic: Optional[str]) -> None:
     _init_session_db()
-    _SESSION_STORE[session_id] = {"last_pokemon": last_pokemon}
+    _SESSION_STORE[session_id] = {"last_pokemon": last_pokemon, "last_topic": last_topic}
     with sqlite3.connect(_SESSION_DB_PATH) as conn:
         conn.execute(
-            "INSERT INTO sessions (session_id, last_pokemon, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(session_id) DO UPDATE SET last_pokemon=excluded.last_pokemon, updated_at=excluded.updated_at",
-            (session_id, last_pokemon, time.time()),
+            "INSERT INTO sessions (session_id, last_pokemon, last_topic, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET last_pokemon=excluded.last_pokemon, last_topic=excluded.last_topic, updated_at=excluded.updated_at",
+            (session_id, last_pokemon, last_topic, time.time()),
         )
         conn.commit()
 
@@ -1024,3 +1110,53 @@ def _is_low_confidence(results: retriever.RetrievalResult, name_candidates: List
         return False
     min_distance = min(results.distances)
     return min_distance > 0.55
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str) -> None:
+    existing = {
+        row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+
+
+def _infer_intent_category(message: str) -> Optional[str]:
+    lowered = message.lower()
+    if "team" in lowered:
+        return "team"
+    if "compare" in lowered or " vs " in lowered or "versus" in lowered:
+        return "compare"
+    if "evolution" in lowered or "evolve" in lowered or "line" in lowered:
+        return "evolution"
+    if "move" in lowered or "moves" in lowered or "learnset" in lowered:
+        return "moves"
+    if "item" in lowered or "items" in lowered:
+        return "items"
+    if "type" in lowered or "matchup" in lowered or "weak" in lowered:
+        return "type"
+    if any(token in lowered for token in ["stat", "stats", "attack", "defense", "speed", "hp"]):
+        return "stats"
+    if "ability" in lowered or "abilities" in lowered:
+        return "abilities"
+    if "height" in lowered or "weight" in lowered:
+        return "profile"
+    return None
+
+
+def _needs_clarification(message: str, intent: Optional[str]) -> bool:
+    lowered = message.lower()
+    ambiguous = any(token in lowered for token in ["strongest", "best", "top", "greatest", "powerful"])
+    if not ambiguous:
+        return False
+    if intent in {"stats", "team", "moves", "items", "type"}:
+        return False
+    return True
+
+
+def _augment_question_with_memory(message: str, last_pokemon: Optional[str], last_topic: Optional[str]) -> str:
+    if not last_pokemon:
+        return message
+    if _is_followup_question(message) or "it" in message.lower():
+        topic = f" about {last_topic}" if last_topic else ""
+        return f"{message} (about {last_pokemon}{topic})"
+    return message

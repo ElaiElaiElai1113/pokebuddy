@@ -52,6 +52,7 @@ function App() {
   const [error, setError] = useState<string | null>(null)
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({})
   const [citationTabs, setCitationTabs] = useState<Record<string, 'snippet' | 'meta'>>({})
+  const [suggestions, setSuggestions] = useState<string[]>([])
 
   const sendMessage = async (prompt: string) => {
     if (!prompt.trim() || loading) return
@@ -107,6 +108,33 @@ function App() {
       void sendMessage(input)
     }
   }
+
+  useEffect(() => {
+    if (!input.trim()) {
+      setSuggestions([])
+      return
+    }
+    const controller = new AbortController()
+    const timeout = setTimeout(async () => {
+      try {
+        const response = await fetch(
+          `${apiBase}/autocomplete?q=${encodeURIComponent(input.trim())}`,
+          { signal: controller.signal }
+        )
+        if (!response.ok) return
+        const payload = await response.json()
+        setSuggestions(payload.results || [])
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          setSuggestions([])
+        }
+      }
+    }, 250)
+    return () => {
+      controller.abort()
+      clearTimeout(timeout)
+    }
+  }, [input, apiBase])
 
   const pinnedPokemon = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -367,6 +395,22 @@ function App() {
                 Send
               </button>
             </div>
+            {suggestions.length > 0 && (
+              <div className="autocomplete">
+                {suggestions.map((suggestion) => (
+                  <button
+                    key={suggestion}
+                    type="button"
+                    onClick={() => {
+                      setInput(suggestion)
+                      setSuggestions([])
+                    }}
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
+            )}
             {error && <p className="error">{error}</p>}
             <p className="hint">Grounded answers pull from the local Purukitto dataset.</p>
           </form>

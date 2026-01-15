@@ -477,6 +477,26 @@
   cursor: not-allowed;
 }
 
+.autocomplete {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.autocomplete button {
+  border: none;
+  background: #fff3dd;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 0.8rem;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.autocomplete button:hover {
+  background: #ffd7b8;
+}
+
 .context-bar {
   display: flex;
   justify-content: space-between;

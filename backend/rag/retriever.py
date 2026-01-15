@@ -1,11 +1,12 @@
 from dataclasses import dataclass
-import difflib
 import json
 import math
 import os
 import re
 import time
 from typing import Dict, List, Optional, Tuple
+
+from rapidfuzz import fuzz
 
 import chromadb
 from chromadb.config import Settings
@@ -164,12 +165,17 @@ def _query_with_name_filter(collection, question: str, top_k: int, focus_name: O
 
 
 def find_name_candidates(question: str) -> List[str]:
-    return [candidate for candidate, _kinds in _extract_name_candidates(question)]
+    normalized = _normalize_text(question)
+    compact = _normalize_compact(question)
+    candidates = _extract_name_candidates(normalized)
+    if not candidates and compact:
+        candidates = _compact_name_candidates(compact)
+    return [candidate for candidate, _kinds in candidates]
 
 
 def _extract_name_candidates(question: str) -> List[Tuple[str, List[str]]]:
     name_map = _get_name_map()
-    normalized_question = _normalize_text(question)
+    normalized_question = question
     matches = []
     for key, value in name_map.items():
         if f" {key} " in normalized_question:
@@ -188,6 +194,14 @@ def _get_name_map() -> Dict[str, Tuple[str, List[str]]]:
         return _NAME_CACHE
 
     name_map: Dict[str, Tuple[str, List[str]]] = {}
+    common_misspellings = {
+        "pikachuu": "pikachu",
+        "charzard": "charizard",
+        "charizardd": "charizard",
+        "squirtel": "squirtle",
+        "bulbasor": "bulbasaur",
+    }
+
     for path in _get_dataset_paths():
         records = load_records(path)
         kind = _infer_kind_from_name(Path(path).name)
@@ -203,6 +217,12 @@ def _get_name_map() -> Dict[str, Tuple[str, List[str]]]:
                 name_map[normalized] = (existing_name, kinds)
             else:
                 name_map[normalized] = (name, [kind])
+
+    for wrong, correct in common_misspellings.items():
+        normalized_wrong = _normalize_text(wrong).strip()
+        normalized_correct = _normalize_text(correct).strip()
+        if normalized_correct in name_map:
+            name_map[normalized_wrong] = name_map[normalized_correct]
     _NAME_CACHE = name_map
     return name_map
 
@@ -214,9 +234,19 @@ def _fuzzy_name_candidates(question: str, name_map: Dict[str, Tuple[str, List[st
     keys = list(name_map.keys())
     matches = []
     for token in tokens:
-        close = difflib.get_close_matches(token, keys, n=2, cutoff=0.88)
-        for match in close:
-            matches.append(name_map[match])
+        for key in keys:
+            if fuzz.ratio(token, key) >= 90 or fuzz.partial_ratio(token, key) >= 92:
+                matches.append(name_map[key])
+    matches.sort(key=lambda item: len(item[0]), reverse=True)
+    return matches
+
+
+def _compact_name_candidates(compact_query: str) -> List[Tuple[str, List[str]]]:
+    name_map = _get_name_map()
+    matches = []
+    for key, value in name_map.items():
+        if _normalize_compact(key) in compact_query:
+            matches.append(value)
     matches.sort(key=lambda item: len(item[0]), reverse=True)
     return matches
 
@@ -288,6 +318,11 @@ def _normalize_text(value: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9\\s]", " ", value.lower())
     cleaned = re.sub(r"\\s+", " ", cleaned).strip()
     return f" {cleaned} "
+
+
+def _normalize_compact(value: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]", "", value.lower())
+    return cleaned
 
 
 def _preferred_kinds(question: str) -> List[str]:

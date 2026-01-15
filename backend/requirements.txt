@@ -4,3 +4,4 @@ chromadb>=0.4.24
 sentence-transformers>=2.6.1
 openai>=1.30.0
 requests>=2.32.0
+rapidfuzz>=3.10.1

@@ -28,7 +28,8 @@ def _generate_with_openai(question: str, context_chunks: List[Dict[str, str]]) -
 
     system_prompt = (
         "You are Pokebuddy, a study coach for Pokemon data. "
-        "First list a short 'Key facts' section using the sources. Then provide the answer. "
+        "Structure responses as:\n"
+        "Key facts (bullets, with citations) -> Answer -> Next step (one suggestion).\n"
         "Answer using the provided sources. If a detail is not in the sources, you may use general "
         "knowledge only if you are confident; label it as 'General knowledge:'. "
         "If you are unsure, say you don't know. "
@@ -54,7 +55,8 @@ def _generate_with_ollama(question: str, context_chunks: List[Dict[str, str]]) -
     )
     system_prompt = (
         "You are Pokebuddy, a study coach for Pokemon data. "
-        "First list a short 'Key facts' section using the sources. Then provide the answer. "
+        "Structure responses as:\n"
+        "Key facts (bullets, with citations) -> Answer -> Next step (one suggestion).\n"
         "Use the sources when they are relevant. You may use general knowledge only if the sources "
         "do not contain the needed information and you are confident. "
         "If unsure, say you don't know. "
