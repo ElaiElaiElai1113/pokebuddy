@@ -5,10 +5,13 @@ Pokebuddy is a web-based Pokedex study assistant that uses Retrieval-Augmented G
 ## Highlights
 
 - Grounded answers with citations and source cards
-- Multi-turn memory (session-based) with persistent session id in the browser
+- Multi-turn memory (session-based) persisted in SQLite + browser session id
 - Image support (sprites/thumbnails) in source cards
 - Stat rankings (e.g., fastest Pokemon, top 3 by attack)
 - Direct lookups for types, moves, and items
+- Autocomplete + typo tolerance (fuzzy matching)
+- Team builder for type coverage
+- Optional PokeAPI + local Ollama support
 
 ## Stack
 
@@ -92,19 +95,31 @@ See `backend/data/README.md` for expected formats.
 - `GET /api/health` — collection status
 - `POST /api/ingest` — build Chroma index
 - `POST /api/chat` — ask questions (returns answer + citations)
+- `GET /api/autocomplete?q=<query>` — name suggestions
 
 ## Example Questions
 
 - “Who is Charizard?”
 - “What’s strong against Electric type?”
 - “Top 3 by attack”
+- “Build a team around Charizard”
 - “What does Thunderbolt do?”
 - “What does Master Ball do?”
 
 ## Development Notes
 
 - If you change dataset fields or metadata, delete `backend/chroma/` and re-ingest.
+- Session memory is stored in `backend/session.sqlite3`.
 - The backend only serves API routes; the UI runs on `http://localhost:5173`.
+
+## Changelog
+
+- Added multi-source retrieval (Pokedex, types, moves, items)
+- Added PokeAPI enrichment with offline warning
+- Added Ollama local LLM support
+- Added stat ranking, team builder, and list queries
+- Added autocomplete + fuzzy typo handling
+- Added enhanced chat UI (source cards, tabs, typing indicator, context bar)
 
 ## Deployment (Guided)
 
